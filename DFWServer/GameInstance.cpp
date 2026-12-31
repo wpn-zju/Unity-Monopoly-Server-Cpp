@@ -7,26 +7,28 @@
 #include "MapHelper.h"
 
 constexpr auto EVENT_GRADUATE = 45;
+constexpr int TUITION = 1500;
+constexpr int MINING_FEE = 3000;
+enum CareerDecision { LunarMission = 46, Prospect, Film, Debate, Treasure, Harvest, Investment };
 
 using namespace std;
 
+void TableInstance::setSpeed(int level) {
+	static constexpr int intervals[] = {700, 350, 175, 88};
+	settings.setSpeed(level);
+	moveIntervalInMilliseconds = intervals[settings.getSpeed() - 1];
+}
+
 void TableInstance::init(const unordered_map<int, ClientState>& clients) {
-	waitingIntervalInMilliseconds = 100;
-	switch (settings.getSpeed())
-	{
-	case 1:
-		moveIntervalInMilliseconds = 1000; break;
-	case 2:
-		moveIntervalInMilliseconds = 700; break;
-	case 3:
-		moveIntervalInMilliseconds = 500; break;
-	case 4:
-		moveIntervalInMilliseconds = 300; break;
-	default:
-		moveIntervalInMilliseconds = 700; break;
-	}
+	waitingIntervalInMilliseconds = 25;
+	setSpeed(settings.getSpeed());
 	maximumWaitingTimeInMilliseconds = 1000 * settings.getWaitTime();
 
+	stopping = false;
+	openingRound = true;
+	active = 0;
+	pendingEvent = -1;
+	event.eventReset();
 	players.clear();
 	for (auto it = clients.cbegin(); it != clients.cend(); ++it) {
 		players.emplace(
@@ -41,8 +43,27 @@ void TableInstance::init(const unordered_map<int, ClientState>& clients) {
 	cardListInit();
 }
 
+namespace { struct StopGame {}; }
+
 void TableInstance::start() {
-	cycle();
+	lock_guard<mutex> guard(turnMutex);
+	try {
+		if (!stopping) cycle();
+	} catch (const StopGame&) {
+		// Owner is shutting down and will join this worker.
+	}
+}
+
+void TableInstance::stop() {
+	stopping = true;
+	wake.notify_all();
+}
+
+void TableInstance::pauseFor(int milliseconds) {
+	if (milliseconds == 0) return;
+	// start() owns turnMutex. Release it while waiting for the network thread.
+	if (wake.wait_for(turnMutex, chrono::milliseconds(milliseconds), [this] { return stopping.load(); }))
+		throw StopGame{};
 }
 
 void TableInstance::checkBankruptcy() {
@@ -66,6 +87,7 @@ void TableInstance::cycle() {
 			}
 			action();
 		}
+		openingRound = false;
 		checkBankruptcy();
 	}
 	terminate();
@@ -85,10 +107,16 @@ void TableInstance::action() {
 	} while (step);
 }
 
+static bool confirmationOnly(int eid) {
+	return (eid >= 1 && eid <= 4) || eid == 10 || eid == 14 || eid == 19 ||
+		(eid >= 21 && eid <= 25) || (eid >= 27 && eid <= 41) || eid == 100;
+}
+
 Action TableInstance::request(Action current) {
 	Player& p = players.at(active);
 	int pid = active;
 	int eid = getEventId(current, p.position);
+	if (settings.getSpeed() >= 3 && confirmationOnly(eid)) return handleEvents(current);
 	while (true) {
 		p.state == PlayerState::Robot ? oneTimeRequestRobot(pid, eid) : oneTimeRequest(pid, eid);
 		if (checkEvents(current)) return handleEvents(current);
@@ -117,6 +145,7 @@ bool TableInstance::checkGameOver() const {
 }
 
 void TableInstance::crash() {
+	if (openingRound) return;
 	Player& p = players.at(active);
 
 	if (p.position->pointType == PointType::Corner) return;
@@ -130,12 +159,12 @@ void TableInstance::crash() {
 }
 
 int TableInstance::roll(int num) const {
-	int result = 0;
-	random_device rd; mt19937 mt_rand(rd());
-	for (int i = 0; i < num; ++i) {
-		result = result + mt_rand() % 6 + 1;
-	}
-	sendHint(HintType::Roll, { active, num, result });
+	static thread_local mt19937 rng(random_device{}());
+	uniform_int_distribution<int> die(1, 6);
+	int first = die(rng);
+	int result = first;
+	for (int i = 1; i < num; ++i) result += die(rng);
+	sendHint(HintType::Roll, { active, num, result, first });
 	return result;
 }
 
@@ -163,12 +192,13 @@ json TableInstance::capture() const {
 	}
 	return { unordered_map<string, json> {
 		{ "PM", { move(playerMap) } },
-		{ "PIA", { active } } } };
+		{ "PIA", { active } },
+		{ "OPEN", { openingRound } } } };
 }
 
 TableInstance::TableInstance(const function<void(int, const json&)> send) :
 	active(0),
-	maximumWaitingTimeInMillisecondsForAutoPlayer(2000),
+	maximumWaitingTimeInMillisecondsForAutoPlayer(350),
 	maximumWaitingTimeInMilliseconds(30000),
 	waitingIntervalInMilliseconds(1000),
 	moveIntervalInMilliseconds(1000),
@@ -179,18 +209,48 @@ TableInstance::~TableInstance() {
 
 }
 
+namespace {
+int cardFee(const Player& player, ChCardType type) {
+	switch (type) {
+	case ChCardType::NormalCompany:
+		return player.degree != DegreeType::None || player[CareerType::Company] ? 0 : 500;
+	case ChCardType::NormalMoon:
+		return player.degree == DegreeType::Science || player[CareerType::Moon] ? 0 : 5000;
+	case ChCardType::NormalPolitic:
+		return player.degree == DegreeType::Law || player[CareerType::Politic] ? 0 : 3000;
+	case ChCardType::NormalMovie: return player[CareerType::Movie] ? 0 : 1000;
+	case ChCardType::NormalMiner:
+		return player.degree == DegreeType::Engineering || player[CareerType::Miner] ? 0 : MINING_FEE;
+	case ChCardType::NormalFarmer: return player[CareerType::Farmer] ? 0 : 1000;
+	case ChCardType::SpecialSea2X:
+	case ChCardType::NormalSea: return player[CareerType::Sea] ? 0 : 100;
+	case ChCardType::NormalStudy: return player.degree == DegreeType::None ? TUITION : 0;
+	default: return 0;
+	}
+}
+}
+
 bool TableInstance::checkEvents(Action action) const {
 	const Player& p = players.at(active);
 	int eid = getEventId(action, p.position);
 	switch (eid)
 	{
-	// Todo: Card Condition Unchecked
 	case 0:
-		return
-			(event[0] == 1) ||
-			(event[0] == 2 && chCardMap.at(event[1]) == p.pid) ||
-			(event[0] == 3 && exCardMap.at(event[1]) == p.pid) ||
-			(event[0] == 4 && p.retireTimes > 0);
+		if (event[0] == 1) return true;
+		if (event[0] == 4) return p.retireTimes > 0;
+		if (event.size() < 2) return false;
+		if (event[0] == 3)
+			return exCardMap.count(event[1]) && exCardMap.at(event[1]) == p.pid;
+		if (event[0] != 2 || !chCardMap.count(event[1]) || chCardMap.at(event[1]) != p.pid)
+			return false;
+		{
+			auto type = CardDesk::chCards.at(event[1]).chCardType;
+			if (type == ChCardType::NormalAny) {
+				if (event.size() != 3 || event[2] < 0 || event[2] >= (int)ChCardType::NormalAny) return false;
+				type = (ChCardType)event[2];
+			}
+			return p.money >= cardFee(p, type);
+		}
 	case 5:
 		return 
 			(event[0] == 1 && p.money >= 4000) ||
@@ -215,7 +275,7 @@ bool TableInstance::checkEvents(Action action) const {
 			(event[0] == 1 && (
 				p.degree == DegreeType::Engineering ||
 				p[CareerType::Miner] > 0 ||
-				p.money >= 4000)) ||
+				p.money >= MINING_FEE)) ||
 			(event[0] == 2);
 	case 9:
 		return
@@ -253,7 +313,7 @@ bool TableInstance::checkEvents(Action action) const {
 		return
 			(event[0] == 1 && (
 				!(p.degree == DegreeType::None) ||
-				p.money >= 500)) ||
+				p.money >= TUITION)) ||
 			(event[0] == 2);
 	case 18:
 		return
@@ -274,49 +334,36 @@ bool TableInstance::checkEvents(Action action) const {
 			(event[0] == 2);
 	case 42:
 		return
-			(event[0] == 1 && p.money >= p.salary / 2) ||
+			(event[0] == 1 && (p.degree == DegreeType::Medicine || p.money >= p.salary / 2)) ||
 			(event[0] == 2);
 	case 45:
-		return playerWithDegree((DegreeType)event[0]) == 0u;
-	case 1:
-	case 2:
-	case 3:
-	case 4:
-	case 10:
-	case 14:
-	case 19:
-	case 21:
-	case 22:
-	case 23:
-	case 24:
-	case 25:
-	case 27:
-	case 28:
-	case 29:
-	case 30:
-	case 31:
-	case 32:
-	case 33:
-	case 34:
-	case 35:
-	case 36:
-	case 37:
-	case 38:
-	case 39:
-	case 40:
-	case 41:
+		return event[0] == (int)DegreeType::Normal ||
+			(event[0] >= 1 && event[0] <= 4 && !playerWithDegree((DegreeType)event[0]));
+	case Film:
+	case Debate:
+		return (event.size() == 1 && event[0] == 1) ||
+			(event.size() == 2 && event[0] == 2 && event[1] != active && players.count(event[1]));
+	case LunarMission:
+	case Prospect:
+	case Treasure:
+	case Harvest:
+	case Investment:
+		return event.size() == 1 && (event[0] == 1 || event[0] == 2);
 	case 43:
 	case 44:
-	case 100:
-		return true;
+		return event[0] == 1 || event[0] == 2;
 	default:
-		return false;
+		return confirmationOnly(eid);
 	}
 }
 
 Action TableInstance::handleEvents(Action action) {
 	Player& p = players.at(active);
 	int eid = getEventId(action, p.position);
+	if (eid >= LunarMission && eid <= Investment) {
+		careerChoice(p, eid);
+		return {ActionType::None};
+	}
 	switch (eid)
 	{
 	case 0: {
@@ -337,56 +384,36 @@ Action TableInstance::handleEvents(Action action) {
 				chCardMap[card.cid] = 0u;
 				discardChList.push_back(card.cid);
 				sendState();
-				sendHint(HintType::UseChCard, { p.pid, card.cid });
+				sendHint(HintType::UseChCard, { p.pid, card.cid, 0, 0 });
 				return { 0 };
 			}
 
+			const int fee = cardFee(p, cardType);
+			if (fee) p.money_modifier(-fee);
 			switch (cardType)
 			{
 			case ChCardType::NormalCompany:
-				if (p.degree == DegreeType::None && p[CareerType::Company] == 0) {
-					p.money_modifier(-500);
-				}
 				step = 14;
 				break;
 			case ChCardType::NormalMoon:
-				if (p.degree != DegreeType::Science && p[CareerType::Moon] == 0) {
-					p.money_modifier(-5000);
-				}
 				step = 6;
 				break;
 			case ChCardType::NormalPolitic:
-				if (p.degree != DegreeType::Law && p[CareerType::Politic] == 0) {
-					p.money_modifier(-3000);
-				}
 				step = 30;
 				break;
 			case ChCardType::NormalMovie:
-				if (p[CareerType::Movie] == 0) {
-					p.money_modifier(-1000);
-				}
 				step = 27;
 				break;
 			case ChCardType::NormalMiner:
-				if (p.degree != DegreeType::Engineering && p[CareerType::Miner] == 0) {
-					p.money_modifier(-4000);
-				}
 				step = 9;
 				break;
 			case ChCardType::NormalFarmer:
-				if (p[CareerType::Farmer] == 0) {
-					p.money_modifier(-1000);
-				}
 				step = 22;
 				break;
 			case ChCardType::NormalSea:
-				if (p[CareerType::Sea] == 0) {
-					p.money_modifier(-100);
-				}
 				step = 17;
 				break;
 			case ChCardType::NormalStudy:
-				p.money_modifier(-500);
 				step = 25;
 				break;
 			case ChCardType::Holiday:
@@ -405,9 +432,6 @@ Action TableInstance::handleEvents(Action action) {
 				step = 30;
 				break;
 			case ChCardType::SpecialSea2X:
-				if (p[CareerType::Sea] == 0) {
-					p.money_modifier(-100);
-				}
 				p.double_happiness_modifier(true);
 				step = 17;
 				break;
@@ -419,7 +443,7 @@ Action TableInstance::handleEvents(Action action) {
 			chCardMap[card.cid] = 0u;
 			discardChList.push_back(card.cid);
 			sendState();
-			sendHint(HintType::UseChCard, { p.pid, card.cid });
+			sendHint(HintType::UseChCard, { p.pid, card.cid, step, fee });
 			playerMove(p, true, step);
 			p.career_select_modifier(!(card.chCardType == ChCardType::Holiday));
 			return { ActionType::None };
@@ -440,7 +464,7 @@ Action TableInstance::handleEvents(Action action) {
 		}
 	}	
 	case 42: {
-		// 医生直接出院
+		// 鍖荤敓鐩存帴鍑洪櫌
 		if (p.degree == DegreeType::Medicine) {
 			return { 0 };
 		}
@@ -505,10 +529,12 @@ Action TableInstance::handleEvents(Action action) {
 		}
 		else if (event[0] == 2) {
 			p.money_modifier(-8000);
+			p.reputationGuard = (std::max)(4, p.reputationGuard);
 			p.reputation_modifier(8);
 		}
 		else if (event[0] == 3) {
 			p.money_modifier(-12000);
+			p.reputationGuard = 8;
 			p.reputation_modifier(12);
 		}
 		return { ActionType::None };
@@ -528,16 +554,19 @@ Action TableInstance::handleEvents(Action action) {
 		else if (event[0] == 2) {
 			p.money_modifier(-8000);
 			p.happiness_modifier(8);
+			drawCard(true, p.pid);
 		}
 		else if (event[0] == 3) {
 			p.money_modifier(-16000);
-			p.happiness_modifier(12);
+			p.happiness_modifier(14);
+			drawCard(true, p.pid);
+			drawCard(true, p.pid);
 		}
 		return { ActionType::None };
 	case 8:
 		if (event[0] == 1) {
 			if (!(p.degree == DegreeType::Engineering || p[CareerType::Miner] > 0)) {
-				p.money_modifier(-4000);
+				p.money_modifier(-MINING_FEE);
 			}
 			p.career_select_modifier(true);
 		}
@@ -596,6 +625,7 @@ Action TableInstance::handleEvents(Action action) {
 		if (event[0] == 1) {
 			p.money_modifier(-p.salary);
 			p.happiness_modifier(p.salary / 1000);
+			if (p.salary > 0) drawCard(true, p.pid);
 		}
 		else if (event[0] == 2) {
 			p.happiness_modifier(-1);
@@ -604,7 +634,7 @@ Action TableInstance::handleEvents(Action action) {
 	case 17:
 		if (event[0] == 1) {
 			if (p.degree == DegreeType::None) {
-				p.money_modifier(-500);
+				p.money_modifier(-TUITION);
 				p.career_select_modifier(true);
 			}
 			else {
@@ -704,10 +734,67 @@ Action TableInstance::handleEvents(Action action) {
 		return { ActionType::None };
 	case 45:
 		p.degree_modifier((DegreeType)event[0]);
-		p.salary_modifier(2000);
+		p.salary_modifier(p.degree == DegreeType::Normal ? 2000 : 1000);
 		return { ActionType::None };
 	default:
 		return { ActionType::None };
+	}
+}
+
+// A targeted decision is resolved in the active player's turn. The other
+// player never has to acknowledge it, including when they are offline.
+void TableInstance::careerChoice(Player& p, int eid) {
+	const bool alternate = event[0] == 2;
+	switch (eid) {
+	case LunarMission:
+		if (!alternate) p.salary_modifier(2000);
+		else if (roll(1) >= 4) p.reputation_modifier(10);
+		else p.cant_move_modifier(true);
+		break;
+	case Prospect:
+		drawCard(true, p.pid);
+		if (!alternate) p.money_modifier(3000);
+		else if (roll(1) >= 4) p.money_modifier(7000);
+		break;
+	case Film:
+		if (!alternate) p.reputation_modifier(6);
+		else {
+			auto& partner = players.at(event[1]);
+			p.money_modifier(4000);
+			p.reputation_modifier(4);
+			partner.reputation_modifier(2);
+			sendHint(HintType::Collaboration, {p.pid, partner.pid});
+		}
+		break;
+	case Debate:
+		if (!alternate) {
+			drawCard(true, p.pid);
+			drawCard(true, p.pid);
+		} else {
+			auto& rival = players.at(event[1]);
+			bool won = roll(1) >= 4;
+			if (won) {
+				p.reputation_modifier(8);
+				rival.reputation_modifier(-3);
+			} else rival.reputation_modifier(2);
+			sendHint(HintType::Debate, {p.pid, rival.pid, won});
+		}
+		break;
+	case Treasure:
+		if (!alternate) p.money_modifier(1000 * roll(1));
+		else {
+			drawCard(false, p.pid);
+			drawCard(false, p.pid);
+		}
+		break;
+	case Harvest:
+		if (!alternate) p.money_modifier(3000);
+		else if (roll(1) >= 3) p.money_modifier(6000);
+		break;
+	case Investment:
+		if (!alternate) p.money_modifier(2000);
+		else p.salary_modifier(1000);
+		break;
 	}
 }
 
@@ -733,6 +820,7 @@ void TableInstance::playerInit(Player& p) {
 }
 
 void TableInstance::playerBankrupt(Player& p) {
+	p.reputationGuard = 0;
 	p.position = MapPoint::getStart();
 	p.money = settings.getStartMoney();
 	p.happiness = settings.getStartHappiness();
@@ -759,7 +847,7 @@ void TableInstance::playerMove(Player& p, bool leap, int step) {
 				p.double_happiness_modifier(false);
 			}
 
-			this_thread::sleep_for(chrono::milliseconds(moveIntervalInMilliseconds));
+			pauseFor(settings.getSpeed() >= 3 ? (std::min)(35, moveIntervalInMilliseconds) : moveIntervalInMilliseconds);
 		}
 	}
 	else {
@@ -810,6 +898,10 @@ void TableInstance::playerMove(Player& p, bool leap, int step) {
 
 				if (p.position == MapPoint::getStart()) {
 					p.money_modifier(p.salary);
+					if (p.dividend()) {
+						p.money_modifier(p.dividend());
+						sendHint(HintType::Dividend, {p.pid, p.dividend()});
+					}
 				}
 			}
 
@@ -817,10 +909,11 @@ void TableInstance::playerMove(Player& p, bool leap, int step) {
 				p.double_happiness_modifier(false);
 			}
 
-			this_thread::sleep_for(chrono::milliseconds(moveIntervalInMilliseconds));
+			pauseFor(moveIntervalInMilliseconds);
 		}
 	}
 
+	sendHint(HintType::Land, { p.pid, p.position->pid });
 	if (p.position == MapPoint::getHoliday()) {
 		p.happiness_modifier(4);
 	}
@@ -833,18 +926,21 @@ int TableInstance::playerWithDegree(DegreeType degree) const {
 
 void TableInstance::oneTimeRequest(int pid, int eid) {
 	event.eventReset();
+	pendingEvent = eid;
+	decisionId = decisionId == INT32_MAX ? 1 : decisionId + 1;
 
 	send(pid, { unordered_map<string, json> {
 		{ "PT", { (int)PacketTypeServer::PlayerRequest } },
-		{ "D", { unordered_map<string, json> { { "E", { eid } } } } }
+		{ "D", { unordered_map<string, json> { { "E", { eid } }, { "Q", decisionId } } } }
 	} });
 
-	auto tpStart = chrono::system_clock::now();
+	auto tpStart = chrono::steady_clock::now();
 
 	while (!event) {
-		this_thread::sleep_for(chrono::milliseconds(waitingIntervalInMilliseconds));
+		pauseFor(waitingIntervalInMilliseconds);
+		if (event) break;
 		
-		auto tp = chrono::system_clock::now();
+		auto tp = chrono::steady_clock::now();
 		
 		if (players.at(pid).state == PlayerState::HumanLeft) {
 			if (chrono::duration_cast<chrono::milliseconds>(tp - tpStart).count() > maximumWaitingTimeInMillisecondsForAutoPlayer) {
@@ -863,12 +959,14 @@ void TableInstance::oneTimeRequest(int pid, int eid) {
 		}
 	}
 
+	pendingEvent = -1;
 	send(pid, { unordered_map<string, json> {
 		{ "PT", { (int)PacketTypeServer::PlayerAcknowlege } }
 	} });
 }
 
 void TableInstance::oneTimeRequestRobot(int pid, int eid) {
+	if (moveIntervalInMilliseconds > 0) pauseFor(30);
 	event.eventReset();
 	eventSetDefault(pid, eid);
 }
@@ -907,6 +1005,8 @@ void TableInstance::sendHint(HintType hintType, initializer_list<int64_t> param)
 }
 
 void TableInstance::cardListInit() {
+	chCardMap.clear();
+	exCardMap.clear();
 	for (const ChCard& card : CardDesk::chCards)
 		chCardMap.emplace(card.cid, 0u);
 	for (const ExCard& card : CardDesk::exCards)
@@ -932,54 +1032,22 @@ void TableInstance::cardListRoll(vector<int>& rolledList) {
 }
 
 void TableInstance::drawCard(bool exp, int owner) {
-	// 机器人暂时不抽卡 改为奖励1000元
-	if (players.at(owner).state == PlayerState::Robot) {
-		players.at(owner).money_modifier(1000);
+	auto& deck = exp ? currentExList : currentChList;
+	auto& discard = exp ? discardExList : discardChList;
+	auto& owners = exp ? exCardMap : chCardMap;
+	if (deck.empty()) {
+		deck.swap(discard);
+		cardListRoll(deck);
+	}
+	if (deck.empty()) {
+		sendHint(exp ? HintType::CardRunOutEx : HintType::CardRunOutCh, { owner });
 		return;
 	}
-
-	if (exp)
-	{
-		if (currentExList.empty()) {
-			sendHint(HintType::CardRunOutEx, { owner });
-			return;
-		}
-
-		int cid = currentExList[0];
-		currentExList.erase(currentExList.begin());
-		exCardMap[cid] = owner;
-
-		// 抽卡卡组最后一张卡片被取走后 将使用过的卡组打乱后作为新的抽卡卡组
-		if (currentExList.empty())
-		{
-			currentExList = discardExList;
-			cardListRoll(currentExList);
-			discardExList.clear();
-		}
-
-		sendHint(HintType::DrawCardEx, { owner, cid });
-	}
-	else
-	{
-		if (currentChList.empty()) {
-			sendHint(HintType::CardRunOutCh, { owner });
-			return;
-		}
-
-		int cid = currentChList[0];
-		currentChList.erase(currentChList.begin());
-		chCardMap[cid] = owner;
-
-		// 抽卡卡组最后一张卡片被取走后 将使用过的卡组打乱后作为新的抽卡卡组
-		if (currentChList.empty())
-		{
-			currentChList = discardChList;
-			cardListRoll(currentChList);
-			discardChList.clear();
-		}
-		
-		sendHint(HintType::DrawCardCh, { owner, cid });
-	}
+	int cid = deck.back();
+	deck.pop_back();
+	owners.at(cid) = owner;
+	sendState();
+	sendHint(exp ? HintType::DrawCardEx : HintType::DrawCardCh, { owner, cid });
 }
 
 vector<json> TableInstance::collect(bool exp, int owner) const {
@@ -1010,9 +1078,80 @@ void TableInstance::eventSetDefault(int pid, int eid) {
 
 	switch (eid)
 	{
-	case 0:
-		// Todo: Add AI Strategy for Cards.
-		event.eventSet(vector<int> { 1 });
+	case 0: {
+		// Spend a step card only for a known scoring square. Prefer the best
+		// weighted gain and include salary for crossing the starting square.
+		int bestGain = 0, bestCard = -1;
+		for (const auto& card : CardDesk::exCards) {
+			if (exCardMap.at(card.cid) != pid) continue;
+			const MapPoint* dest = p.position;
+			int cash = 0;
+			for (int i = 0; i < card.step; ++i) {
+				dest = i == 0 && p.careerSelect ? dest->next_entry() : dest->next();
+				if (dest == MapPoint::getStart()) cash += p.salary + p.dividend();
+			}
+			int happy = 0, reputation = 0;
+			switch (dest->eid_end) {
+			case 1: cash += p.salary; break;
+			case 3: happy = 4; break;
+			case Prospect: case Harvest: cash += 3000; break;
+			case Treasure: cash += 3500; break;
+			case Investment: cash += 2000; break;
+			case Film: reputation = 6; break;
+			case Debate: reputation = 4; break;
+			case 100:
+				cash += dest->params[0];
+				happy = dest->params[2] * (p.doubleHappiness ? 2 : 1);
+				reputation = dest->params[3];
+				break;
+			default: continue;
+			}
+			int gain = ((p.money + cash) / 1000 - p.money / 1000) * settings.getScorePerKMoney()
+				+ happy * settings.getScorePerHappiness() + reputation * settings.getScorePerReputation();
+			if (p.money + cash >= 0 && gain > bestGain) {
+				bestGain = gain;
+				bestCard = card.cid;
+			}
+		}
+		if (bestCard >= 0) {
+			event.eventSet(vector<int>{3, bestCard});
+			break;
+		}
+		if (!p.careerSelect && p.position->pointType != PointType::Career) {
+			int bestValue = 0;
+			vector<int> choice;
+			for (const auto& card : CardDesk::chCards) {
+				if (chCardMap.at(card.cid) != pid) continue;
+				auto type = card.chCardType;
+				if (type == ChCardType::NormalAny) {
+					type = p.degree == DegreeType::None && p.money >= TUITION ?
+						ChCardType::NormalStudy : ChCardType::NormalSea;
+				}
+				// Graduates can otherwise redraw the same study cards forever.
+				if (type == ChCardType::NormalStudy && p.degree != DegreeType::None) continue;
+				int fee = cardFee(p, type);
+				if (p.money < fee) continue;
+				// Prefer free routes and keep a cash reserve for the next turn.
+				int value = 3 * settings.getScorePerKMoney();
+				if (type == ChCardType::Holiday || type == ChCardType::SpecialSea2X)
+					value = 4 * settings.getScorePerHappiness();
+				if (type == ChCardType::NormalStudy && p.degree == DegreeType::None)
+					value += 2 * settings.getScorePerKMoney();
+				value -= ((fee + 999) / 1000) * settings.getScorePerKMoney();
+				if (fee && p.money - fee < 1000) value -= 3;
+				if (value > bestValue) {
+					bestValue = value;
+					choice = {2, card.cid, (int)type};
+				}
+			}
+			if (!choice.empty()) {
+				event.eventSet(move(choice));
+				break;
+			}
+		}
+		event.eventSet(vector<int>{1});
+		break;
+	}
 	case 5:
 		if (p.money >= 12000 && 12 * NON_MONEY_FACTOR * settings.getScorePerReputation() >= 12 * MONEY_FACTOR * settings.getScorePerKMoney())
 			event.eventSet(vector<int> { 3 });
@@ -1030,7 +1169,7 @@ void TableInstance::eventSetDefault(int pid, int eid) {
 			event.eventSet(vector<int> { 2 });
 		break;
 	case 7:
-		if (p.money >= 16000 && 12 * NON_MONEY_FACTOR * settings.getScorePerHappiness() >= 16 * MONEY_FACTOR * settings.getScorePerKMoney())
+		if (p.money >= 16000 && 14 * NON_MONEY_FACTOR * settings.getScorePerHappiness() >= 16 * MONEY_FACTOR * settings.getScorePerKMoney())
 			event.eventSet(vector<int> { 3 });
 		else if (p.money >= 8000 && 8 * NON_MONEY_FACTOR * settings.getScorePerHappiness() >= 8 * MONEY_FACTOR * settings.getScorePerKMoney())
 			event.eventSet(vector<int> { 2 });
@@ -1040,7 +1179,7 @@ void TableInstance::eventSetDefault(int pid, int eid) {
 			event.eventSet(vector<int> { 4 });
 		break;
 	case 8:
-		if (p.degree == DegreeType::Engineering || p.careerInfo.at(CareerType::Miner) > 0 || p.money >= 4000)
+		if (p.degree == DegreeType::Engineering || p.careerInfo.at(CareerType::Miner) > 0 || p.money >= MINING_FEE)
 			event.eventSet(vector<int> { 1 });
 		else
 			event.eventSet(vector<int> { 2 });
@@ -1078,14 +1217,13 @@ void TableInstance::eventSetDefault(int pid, int eid) {
 			event.eventSet(vector<int> { 2 });
 		break;
 	case 16: {
-		if (p.money >= p.salary && NON_MONEY_FACTOR * settings.getScorePerHappiness() >= MONEY_FACTOR * settings.getScorePerKMoney())
-			event.eventSet(vector<int> { 2 });
-		else
-			event.eventSet(vector<int> { 2 });
+		int cost = (p.money / 1000 - (p.money - p.salary) / 1000) * settings.getScorePerKMoney();
+		int benefit = (p.salary / 1000 + (p.happiness > 0 ? 1 : 0)) * settings.getScorePerHappiness();
+		event.eventSet(vector<int>{p.money >= p.salary && benefit > cost ? 1 : 2});
 		break;
 	}
 	case 17: 
-		if (!(p.degree == DegreeType::None) || p.money >= 500) 
+		if (p.degree != DegreeType::None || p.money >= TUITION)
 			event.eventSet(vector<int> { 1 });
 		else
 			event.eventSet(vector<int> { 2 });
@@ -1113,6 +1251,38 @@ void TableInstance::eventSetDefault(int pid, int eid) {
 			event.eventSet(vector<int> { 1 });
 		else
 			event.eventSet(vector<int> { 2 });
+		break;
+	case Film:
+	case Debate: {
+		const Player* target = nullptr;
+		for (const auto& kv : players) {
+			const Player& other = kv.second;
+			if (other.pid == pid) continue;
+			if (!target || (eid == Film ? playerScore(other) < playerScore(*target)
+				: playerScore(other) > playerScore(*target))) target = &other;
+		}
+		bool cooperate = target && 4 * settings.getScorePerKMoney() > 2 * settings.getScorePerReputation()
+			&& playerScore(*target) + 2 * settings.getScorePerReputation() < settings.getScoreTarget();
+		bool challenge = target && (target->reputation > target->reputationGuard ||
+			settings.getScorePerReputation() > settings.getScorePerKMoney());
+		if (eid == Film ? cooperate : challenge) event.eventSet(vector<int>{2, target->pid});
+		else event.eventSet(vector<int>{1});
+		break;
+	}
+	case LunarMission:
+		event.eventSet(vector<int>{playerScore(p) * 2 >= settings.getScoreTarget() ||
+			settings.getScorePerReputation() > settings.getScorePerKMoney() ? 2 : 1});
+		break;
+	case Harvest:
+	case Prospect:
+		event.eventSet(vector<int>{p.money < 1000 ||
+			playerScore(p) + 3 * settings.getScorePerKMoney() >= settings.getScoreTarget() ? 1 : 2});
+		break;
+	case Treasure:
+		event.eventSet(vector<int>{p.money >= 3000 && collect(false, pid).empty() ? 2 : 1});
+		break;
+	case Investment:
+		event.eventSet(vector<int>{p.money < 1500 || playerScore(p) * 2 >= settings.getScoreTarget() ? 1 : 2});
 		break;
 	case 45:
 		if (playerWithDegree(DegreeType::Medicine) == 0u)

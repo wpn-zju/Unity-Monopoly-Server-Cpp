@@ -18,6 +18,8 @@ public:
 	int money;
 	int happiness;
 	int reputation;
+	int reputationGuard = 0;
+	int dividend() const;
 	int salary;
 	DegreeType degree;
 	bool doubleHappiness;

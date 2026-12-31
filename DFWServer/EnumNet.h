@@ -83,7 +83,12 @@ enum struct HintType {
     DrawCardCh = 22,
     DrawCardEx = 23,
     CardRunOutCh = 24,
-    CardRunOutEx = 25
+    CardRunOutEx = 25,
+    Land = 26,
+    Guard = 27,
+    Dividend = 28,
+    Collaboration = 29,
+    Debate = 30
 };
 
 enum struct CareerType {

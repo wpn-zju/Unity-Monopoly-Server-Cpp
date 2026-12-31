@@ -5,8 +5,7 @@
 #include <algorithm>
 #include <sstream>
 #include <fstream>
-#include <io.h>
-#include <fcntl.h>
+#include <stdexcept>
 #include "Utility.h"
 
 using namespace std;
@@ -30,9 +29,16 @@ void MapHelper::mapSetup() {
 
 	vector<string> vecStr = split(data, '\n');
 	
+	if (vecStr.size() < 2) throw runtime_error("Map.txt missing or empty in working directory");
 	vecStr.erase(vecStr.begin());
 
-	for (string& str : vecStr) MapPoint::addEntry(str);
+	for (const auto& str : vecStr) if (!str.empty()) MapPoint::addEntry(str);
+	for (const auto& entry : mapDic) {
+		const auto& point = *entry.second;
+		if (!mapDic.count(point.nid) || (point.entry && !mapDic.count(point.enid)) || point.params.size() < 6)
+			throw runtime_error("Invalid map point " + to_string(entry.first));
+	}
+	getPoint(1);
 
 	printf("MapData Loaded!\n");
 
@@ -47,5 +53,5 @@ void MapHelper::mapCleanup() {
 }
 
 const MapPoint* MapHelper::getPoint(int pid) {
-	return mapDic[pid];
+	return mapDic.at(pid);
 }

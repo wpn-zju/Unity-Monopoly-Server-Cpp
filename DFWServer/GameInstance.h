@@ -1,6 +1,8 @@
 #pragma once
 
 #include <vector>
+#include <condition_variable>
+#include <atomic>
 #include <unordered_map>
 #include <functional>
 #include <random>
@@ -15,9 +17,19 @@ struct Action;
 enum struct ActionType;
 
 class TableInstance {
+	friend struct TableTest;
 public:	
 	// Table Settings
 	TableSettings settings;
+	void setSpeed(int level);
+
+	// The worker releases this mutex at each timed wait. Network handlers
+	// take it for snapshots, responses and changes to auto-play.
+	std::mutex turnMutex;
+	int pendingEvent = -1;
+	int decisionId = 0;
+	void stop();
+	void terminate();
 
 	// Response Event
 	Event event;
@@ -65,7 +77,10 @@ private:
 	// Main
 	bool checkGameOver() const;
 	void checkBankruptcy();
-	void terminate();
+	std::atomic<bool> stopping{false};
+	bool openingRound = true;
+	std::condition_variable_any wake;
+	void pauseFor(int milliseconds);
 	void cycle();
 	void action();
 	void crash();
@@ -84,6 +99,7 @@ private:
 	bool checkEvents(Action) const;
 	Action request(Action);
 	Action handleEvents(Action);
+	void careerChoice(Player&, int);
 	void eventSetDefault(int, int);
 
 	// Interaction

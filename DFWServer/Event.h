@@ -8,6 +8,7 @@
 class Event {
 public:
 	operator bool();
+	size_t size() const { return params.size(); }
 	int operator[](size_t) const;
 
 	bool eventSet(std::vector<int>&&);

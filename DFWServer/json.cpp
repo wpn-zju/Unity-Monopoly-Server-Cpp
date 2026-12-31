@@ -1,6 +1,7 @@
 #include "json.h"
 
 #include <algorithm>
+#include <cctype>
 
 using namespace std;
 
@@ -41,7 +42,7 @@ json::json(uint32_t value) : json_type(value_type::Number), object(new int64_t(v
 }
 
 // Truncate
-json::json(uint64_t value) : json_type(value_type::Number), object(new int64_t(max(value, static_cast<uint64_t>(INT64_MAX)))) {
+json::json(uint64_t value) : json_type(value_type::Number), object(new int64_t(min(value, static_cast<uint64_t>(INT64_MAX)))) {
 
 }
 
@@ -73,27 +74,87 @@ json::json(value_type valueType, void* object) : json_type(valueType), object(ob
 
 }
 
-json json::create(const string& input) {
-	size_t index = 0;
+namespace {
+class Reader {
+	const string& text;
+	size_t pos = 0;
 
-	switch (read_type(input, index))
-	{
-	case value_type::Boolean:
-		return { value_type::Boolean, bool_parser(input, index) };
-	case value_type::Number:
-		return { value_type::Number, number_parser(input, index) };
-	case value_type::String:
-		return { value_type::String, string_parser(input, index) };
-	case value_type::Array:
-		return { value_type::Array, array_parser(input, index) };
-	case value_type::Object:
-		return { value_type::Object, object_parser(input, index) };
-	default:
-		return {};
+	void space() {
+		while (pos < text.size() && string(" \r\n\t").find(text[pos]) != string::npos) ++pos;
 	}
-
-	return {};
+	bool take(char c) {
+		space();
+		if (pos == text.size() || text[pos] != c) return false;
+		++pos;
+		return true;
+	}
+	void expect(char c) {
+		if (!take(c)) throw invalid_argument("Expected JSON delimiter");
+	}
+	string readString() {
+		expect('"');
+		size_t start = pos;
+		// The wire format stores escaped strings for serialize() to relay verbatim.
+		while (pos < text.size()) {
+			unsigned char c = text.at(pos++);
+			if (c == '"') return text.substr(start, pos - start - 1);
+			if (c < 32) throw invalid_argument("Invalid control character");
+			if (c != '\\') continue;
+			char escape = text.at(pos++);
+			if (escape == 'u') {
+				for (int i = 0; i < 4; ++i)
+					if (!isxdigit((unsigned char)text.at(pos++))) throw invalid_argument("Invalid escape");
+			} else if (string("\"\\/bfnrt").find(escape) == string::npos) {
+				throw invalid_argument("Invalid escape");
+			}
+		}
+		throw invalid_argument("Missing closing quote");
+	}
+	json value(int depth) {
+		if (depth > 32) throw invalid_argument("JSON nesting limit");
+		if (take('{')) {
+			unordered_map<string, json> object;
+			if (!take('}')) {
+				do {
+					string key = readString();
+					expect(':');
+					object.emplace(move(key), value(depth + 1));
+				} while (take(','));
+				expect('}');
+			}
+			return json(move(object));
+		}
+		if (take('[')) {
+			vector<json> array;
+			if (!take(']')) {
+				do { array.emplace_back(value(depth + 1)); } while (take(','));
+				expect(']');
+			}
+			return json(move(array));
+		}
+		if (text.at(pos) == '"') return json(readString());
+		if (!text.compare(pos, 4, "null")) { pos += 4; return {}; }
+		if (!text.compare(pos, 4, "true")) { pos += 4; return json(true); }
+		if (!text.compare(pos, 5, "false")) { pos += 5; return json(false); }
+		size_t begin = pos;
+		if (text.at(pos) == '-') ++pos;
+		if (!isdigit((unsigned char)text.at(pos))) throw invalid_argument("Expected integer");
+		if (text[pos] == '0') ++pos;
+		else while (pos < text.size() && isdigit((unsigned char)text[pos])) ++pos;
+		return json((int64_t)stoll(text.substr(begin, pos - begin)));
+	}
+public:
+	explicit Reader(const string& text) : text(text) {}
+	json parse() {
+		json result = value(0);
+		space();
+		if (pos != text.size()) throw invalid_argument("Unexpected trailing data");
+		return result;
+	}
+};
 }
+
+json json::create(const string& input) { return Reader(input).parse(); }
 
 json json::create(const char* input) { return create(string(input)); }
 
@@ -138,6 +199,7 @@ json::json(json&& that) {
 }
 
 json& json::operator=(const json& that) {
+	if (this == &that) return *this;
 	this->release();
 
 	this->json_type = that.json_type == value_type::Invalid ? value_type::Null : that.json_type;
@@ -174,6 +236,7 @@ json& json::operator=(const json& that) {
 }
 
 json& json::operator=(json&& that) {
+	if (this == &that) return *this;
 	this->release();
 
 	this->json_type = that.json_type;
@@ -183,38 +246,6 @@ json& json::operator=(json&& that) {
 	that.object = nullptr;
 
 	return *this;
-}
-
-value_type json::read_type(const string& input, size_t& index) {
-	while (input[index] == ' '
-		|| input[index] == '\r'
-		|| input[index] == '\n'
-		|| input[index] == '\t') {
-		++index;
-		if (index == input.size()) {
-			return value_type::Invalid;
-		}
-	}
-
-	switch (input[index])
-	{
-	case '"':
-		return value_type::String;
-	case 't':
-		return value_type::Boolean;
-	case 'f':
-		return value_type::Boolean;
-	case '[':
-		return value_type::Array;
-	case '{':
-		return value_type::Object;
-	case 'n':
-		return value_type::Null;
-	case '-':
-		return value_type::Number;
-	default:
-		return input[index] >= '0' && input[index] <= '9' ? value_type::Number : value_type::Invalid;
-	}
 }
 
 string json::serialize() const {
@@ -453,271 +484,56 @@ const json& json::operator[](string&& index) const {
 	throw runtime_error("You can not call string-indexer for a non-object json, source: " + serialize());
 }
 
-/* Unsafe */
 void json::push_back(const json& that) {
 	if (this->json_type == value_type::Array) {
 		this->convert_vector()->push_back(that);
+		return;
 	}
 
 	throw runtime_error("You can not call json::push_back(const json&) for a non-array json, source: " + serialize());
 }
 
-/* Unsafe */
 void json::emplace_back(json&& that) {
 	if (this->json_type == value_type::Array) {
 		this->convert_vector()->emplace_back(that);
+		return;
 	}
 
 	throw runtime_error("You can not call json::emplace_back(json&&) for a non-array json, source: " + serialize());
 }
 
-/* Unsafe */
 void json::insert(const string& key, const json& that) {
 	if (this->json_type == value_type::Object) {
 		this->convert_object()->insert(pair<string, json>(key, that));
+		return;
 	}
 
 	throw runtime_error("You can not call json::insert(const std::string& key, const json& that) for a non-object json, source: " + serialize());
 }
 
-/* Unsafe */
 void json::insert(const string& key, json&& that) {
 	if (this->json_type == value_type::Object) {
 		this->convert_object()->insert(pair<string, json>(key, move(that)));
+		return;
 	}
 
 	throw runtime_error("You can not call json::insert(const std::string& key, json&& that) for a non-object json, source: " + serialize());
 }
 
-/* Unsafe */
 void json::insert(string&& key, const json& that) {
 	if (this->json_type == value_type::Object) {
 		this->convert_object()->insert(pair<string, json>(move(key), that));
+		return;
 	}
 
 	throw runtime_error("You can not call json::insert(std::string&& key, const json& that) for a non-object json, source: " + serialize());
 }
 
-/* Unsafe */
 void json::insert(string&& key, json&& that) {
 	if (this->json_type == value_type::Object) {
 		this->convert_object()->insert(std::make_pair(move(key), move(that)));
+		return;
 	}
 
 	throw runtime_error("You can not call json::insert(std::string&& key, json&& that) for a non-object json, source: " + serialize());
-}
-
-/* Unsafe */
-void* json::null_parser(const string& input, size_t& index) {
-	//if (index == input.size() || input[index] != 'n') throw runtime_error("Unexpected Token at pos " + to_string(index) + ", source: " + input);
-	//++index;
-	//if (index == input.size() || input[index] != 'u') throw runtime_error("Unexpected Token at pos " + to_string(index) + ", source: " + input);
-	//++index;
-	//if (index == input.size() || input[index] != 'l') throw runtime_error("Unexpected Token at pos " + to_string(index) + ", source: " + input);
-	//++index;
-	//if (index == input.size() || input[index] != 'l') throw runtime_error("Unexpected Token at pos " + to_string(index) + ", source: " + input);
-	//++index;
-	//
-	//return nullptr
-
-	index = index + 4;
-
-	return nullptr;
-}
-
-/* Unsafe */
-int64_t* json::number_parser(const string& input, size_t& index) {
-	bool neg = input[index] == '-';
-
-	index += neg;
-
-	int64_t* p = new int64_t(0);
-
-	while (input[index] <= '9' && input[index] >= '0') {
-		*p = *p * 10;
-		*p = *p + input[index] - '0';
-		++index;
-	}
-
-	if (neg) *p *= -1;
-
-	return p;
-}
-
-/* Unsafe */
-bool* json::bool_parser(const string& input, size_t& index) {
-	//if (input[index] == 't') {
-	//	++index;
-	//	if (index == input.size() || input[index] != 'u') return nullptr;
-	//	++index;
-	//	if (index == input.size() || input[index] != 'r') return nullptr;
-	//	++index;
-	//	if (index == input.size() || input[index] != 'e') return nullptr;
-	//	++index;
-	//	
-	//	return new bool(true);
-	//}
-	//else if (input[index] == 'f') {
-	//	++index;
-	//	if (index == input.size() || input[index] != 'a') return nullptr;
-	//	++index;
-	//	if (index == input.size() || input[index] != 'l') return nullptr;
-	//	++index;
-	//	if (index == input.size() || input[index] != 's') return nullptr;
-	//	++index;
-	//	if (index == input.size() || input[index] != 'e') return nullptr;
-	//	++index;
-
-	//	return new bool(false);
-	//}
-
-	//return nullptr;
-
-	bool t = input[index] == 't';
-	index = index + 5 - t;
-	return new bool(t);
-}
-
-/* Unsafe */
-string json::read_string(const string& input, size_t& index) {
-	string ret;
-
-	++index;
-
-	// CHECK OVERFLOW
-	while (input[index] != '"') {
-		// Escape Characters
-		if (input[index] == '\\') {
-			ret.push_back(input[index]);
-			++index;
-		}
-		ret.push_back(input[index]);
-		++index;
-	}
-
-	++index;
-
-	return ret;
-}
-
-/* Unsafe */
-string* json::string_parser(const string& input, size_t& index) {
-	return new string(read_string(input, index));
-}
-
-vector<json>* json::array_parser(const string& input, size_t& index) {
-	vector<json>* p = new vector<json>();
-
-	++index;
-
-	while (input[index] != ']') {
-		switch (input[index])
-		{
-		case ' ':
-		case '\r':
-		case '\n':
-		case '\t':
-		case ',':
-			++index;
-			break;
-		case '[':
-			p->push_back(json(value_type::Array, array_parser(input, index)));
-			break;
-		case '{':
-			p->push_back(json(value_type::Object, object_parser(input, index)));
-			break;
-		case 't':
-			p->push_back(json(value_type::Boolean, bool_parser(input, index)));
-			break;
-		case 'f':
-			p->push_back(json(value_type::Boolean, bool_parser(input, index)));
-			break;
-		case '"':
-			p->push_back(json(value_type::String, string_parser(input, index)));
-			break;
-		case 'n':
-			p->push_back(json(value_type::Null, null_parser(input, index)));
-			break;
-		case '-':
-			p->push_back(json(value_type::Number, number_parser(input, index)));
-			break;
-		default:
-			p->push_back(json(value_type::Number, number_parser(input, index)));
-			break;
-		}
-	}
-
-	++index;
-
-	return p;
-}
-
-/* Unsafe */
-unordered_map<string, json>* json::object_parser(const string& input, size_t& index) {
-	unordered_map<string, json>* p = new unordered_map<string, json>();
-
-	++index;
-
-	int flag = 0;
-	string column = "";
-	while (input[index] != '}') {
-		if (flag == 1) {
-			switch (input[index])
-			{
-			case ' ':
-			case '\r':
-			case '\n':
-			case '\t':
-			case ',':
-			case ':':
-				++index;
-				break;
-			case '[':
-				p->insert({ column, json(value_type::Array, array_parser(input, index)) });
-				flag = 0; column = "";
-				break;
-			case '{':
-				p->insert({ column, json(value_type::Object, object_parser(input, index)) });
-				flag = 0; column = "";
-				break;
-			case 't':
-				p->insert({ column, json(value_type::Boolean, bool_parser(input, index)) });
-				flag = 0; column = "";
-				break;
-			case 'f':
-				p->insert({ column, json(value_type::Boolean, bool_parser(input, index)) });
-				flag = 0; column = "";
-				break;
-			case '"':
-				p->insert({ column, json(value_type::String, string_parser(input, index)) });
-				flag = 0; column = "";
-				break;
-			case 'n':
-				p->insert({ column, json(value_type::Null, null_parser(input, index)) });
-				flag = 0; column = "";
-				break;
-			case '-':
-				p->insert({ column, json(value_type::Number, number_parser(input, index)) });
-				flag = 0; column = "";
-				break;
-			default:
-				p->insert({ column, json(value_type::Number, number_parser(input, index)) });
-				flag = 0; column = "";
-				break;
-			}
-		}
-		else {
-			if (input[index] == '"') {
-				column = read_string(input, index);
-				flag = 1;
-			}
-			else {
-				++index;
-			}
-		}
-	}
-
-	++index;
-
-	return p;
 }

@@ -1,3 +1,4 @@
+#include <stdexcept>
 #include "MapPoint.h"
 
 #include "MapHelper.h"
@@ -16,7 +17,9 @@ vector<int> getParams(const string& data) {
 
 int MapPoint::addEntry(const string& source) {
 	vector<string> vecStr = split(source, '\t');
+	if (vecStr.size() < 13) throw runtime_error("Incomplete map row");
 	int pid = stoi(vecStr[0]);
+	if (MapHelper::mapDic.count(pid)) throw runtime_error("Duplicate map ID");
 	MapHelper::mapDic.insert({ pid, new MapPoint(vecStr) });
 	return pid;
 }

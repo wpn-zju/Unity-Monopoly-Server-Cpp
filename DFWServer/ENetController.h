@@ -12,9 +12,10 @@
 
 class ENetController {
 public:
-    void start();
+    void start(bool (*keepRunning)() = nullptr);
+    uint16_t port() const { return server->address.port; }
 
-    ENetController();
+    explicit ENetController(bool local = false, uint16_t localPort = 58890);
     ~ENetController();
 
 private:
@@ -26,8 +27,14 @@ private:
     std::unordered_map<int, int> clientRoomMap;
     std::unordered_map<int, Room> roomMap;
 
+    std::unordered_map<int, uint32_t> sessions;
+    std::unordered_map<int, std::chrono::steady_clock::time_point> offline;
+    void connected(ENetPeer*, uint32_t);
+    void disconnected(ENetPeer*);
+    void tick();
+    void hint(int, const std::string&);
+    int availableId(bool roomId);
     void send(int, const json&);
-    void receive();
     void confirmConnect(int);
     void handleEvent(int, const json&);
     void playerResponse(int, const json&);

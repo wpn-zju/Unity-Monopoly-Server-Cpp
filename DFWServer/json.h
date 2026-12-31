@@ -73,14 +73,6 @@ private:
 
 	void release();
 
-	static value_type read_type(const std::string& input, std::size_t& index);
-	static std::string read_string(const std::string& input, std::size_t& index);
-	static void* null_parser(const std::string& input, std::size_t& index);
-	static bool* bool_parser(const std::string& input, std::size_t& index);
-	static int64_t* number_parser(const std::string& input, std::size_t& index);
-	static std::string* string_parser(const std::string& input, std::size_t& index);
-	static std::vector<json>* array_parser(const std::string& input, std::size_t& index);
-	static std::unordered_map<std::string, json>* object_parser(const std::string& input, std::size_t& index);
 };
 
 enum struct value_type {

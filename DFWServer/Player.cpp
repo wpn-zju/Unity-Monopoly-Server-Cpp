@@ -78,8 +78,19 @@ void Player::happiness_modifier(int value) {
 	}
 }
 
+int Player::dividend() const {
+	return 1000 * min(2, (*this)[CareerType::Company]);
+}
+
 void Player::reputation_modifier(int value) {
 	int ori = reputation;
+	if (value < 0 && ori > 0 && reputationGuard > 0) {
+		int saved = min(reputationGuard, min(ori, -value));
+		value += saved;
+		reputationGuard = 0;
+		send_state();
+		hint(HintType::Guard, {pid, saved});
+	}
 	int now = reputation + value;
 	now = max(now, 0);
 	reputation = now;
@@ -141,6 +152,8 @@ json Player::capture() const {
 		{ "M", { money } },
 		{ "H", { happiness } },
 		{ "R", { reputation } },
+		{ "RG", { reputationGuard } },
+		{ "DIV", { dividend() } },
 		{ "S", { salary } },
 		{ "DH", { doubleHappiness } },
 		{ "CS", { careerSelect } },
