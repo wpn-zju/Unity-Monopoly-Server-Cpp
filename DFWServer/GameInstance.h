@@ -3,6 +3,7 @@
 #include <vector>
 #include <condition_variable>
 #include <atomic>
+#include <chrono>
 #include <unordered_map>
 #include <functional>
 #include <random>
@@ -13,11 +14,19 @@
 #include "Event.h"
 #include "Player.h"
 
+constexpr int TUITION = 1500;
+constexpr int MINING_FEE = 3000;
+enum CareerDecision { LunarMission = 46, Prospect, Film, Debate, Treasure, Harvest, Investment };
+
+int cardFee(const Player&, ChCardType);
+int cardDestination(ChCardType);
+
 struct Action;
 enum struct ActionType;
 
 class TableInstance {
 	friend struct TableTest;
+	friend class MovePlanner;
 public:	
 	// Table Settings
 	TableSettings settings;
@@ -28,6 +37,8 @@ public:
 	std::mutex turnMutex;
 	int pendingEvent = -1;
 	int decisionId = 0;
+	int remainingMs() const;
+	json pendingRequest() const;
 	void stop();
 	void terminate();
 
@@ -59,6 +70,9 @@ public:
 	~TableInstance();
 
 private:
+	mutable std::mt19937 rng{std::random_device{}()};
+	int round = 0;
+	std::chrono::steady_clock::time_point decisionDeadline;
 	int maximumWaitingTimeInMillisecondsForAutoPlayer;
 	int maximumWaitingTimeInMilliseconds;
 	int waitingIntervalInMilliseconds;

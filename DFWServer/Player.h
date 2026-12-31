@@ -9,10 +9,13 @@
 #include "Utility.h"
 
 enum struct DegreeType;
+enum class Persona { Human, Merchant, Adventurer, Scholar, Rival };
 
 class Player {
 public:
 	PlayerState state;
+	Persona persona = Persona::Human;
+	int cardsPlayed = 0;
 	const int pid;	
 	const MapPoint* position;
 	int money;

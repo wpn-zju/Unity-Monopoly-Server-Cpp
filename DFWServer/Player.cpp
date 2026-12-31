@@ -147,6 +147,8 @@ json Player::capture() const {
 	return {
 		unordered_map<string, json>{
 		{ "ID", { pid } },
+		{ "AI", { (int)persona } },
+		{ "USED", { cardsPlayed } },
 		{ "STT", { (int)state } },
 		{ "P", { position->pid } },
 		{ "M", { money } },

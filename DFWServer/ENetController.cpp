@@ -150,8 +150,7 @@ void ENetController::confirmConnect(int pid) {
 			{ "D", rRoom.instance.capture() }
 		} });
 		if (rRoom.instance.active == pid && rRoom.instance.pendingEvent >= 0 && !rRoom.instance.event)
-			send(pid, unordered_map<string, json>{{"PT", (int)PacketTypeServer::PlayerRequest},
-				{"D", unordered_map<string, json>{{"E", rRoom.instance.pendingEvent}, {"Q", rRoom.instance.decisionId}}}});
+			send(pid, rRoom.instance.pendingRequest());
 	}
 }
 
@@ -196,7 +195,8 @@ void ENetController::playerResponse(int pid, const json& packet) {
 	Room& rRoom = roomMap.at(clientRoomMap.at(pid));
 
 	lock_guard<mutex> guard(rRoom.instance.turnMutex);
-	if (rRoom.state == RoomState::InGame && rRoom.instance.active == pid && rRoom.instance.pendingEvent >= 0) {
+	if (rRoom.state == RoomState::InGame && rRoom.instance.active == pid &&
+		rRoom.instance.pendingEvent >= 0 && rRoom.instance.remainingMs() > 0) {
 		const auto& fields = *packet.convert_object();
 		if (fields.count("Q") && packet["Q"].get_int() != rRoom.instance.decisionId) return;
 		rRoom.instance.event.eventSet(packet["R"].get_vector());

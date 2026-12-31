@@ -11,6 +11,114 @@ void check(bool ok, const char* why) {
 }
 
 struct TableTest {
+	static void decisions() {
+		int timeouts = 0;
+		TableInstance table([&](int, const json& msg) {
+			if (msg["PT"].get_int() == (int)PacketTypeServer::PlayerTimeout) ++timeouts;
+		});
+		table.rng.seed(42);
+		unordered_map<int, ClientState> bots{{1, ClientState::Robot}, {2, ClientState::Robot},
+			{3, ClientState::Robot}, {4, ClientState::Robot}};
+		table.init(bots);
+		int mask = 0;
+		for (auto& entry : table.players) mask |= 1 << (int)entry.second.persona;
+		check(mask == 30, "a personality was duplicated or missing");
+		table.active = 1;
+		table.moveIntervalInMilliseconds = 0;
+		auto& p = table.players.at(1);
+		auto before = table.rng;
+		p.money = 99000;
+		p.position = MapHelper::getPoint(5);
+		table.exCardMap.at(0) = 1;
+		table.oneTimeRequestRobot(1, 0);
+		check(table.event[0] == 3 && table.event[1] == 0 && table.rng == before, "missed winning payday or peeked at dice");
+		table.handleEvents(0);
+		check(p.cardsPlayed == 1 && p.capture()["USED"].get_int() == 1, "card use not recorded");
+		p.money = 8000;
+		p.position = MapHelper::getPoint(34);
+		p.reputation = 35;
+		table.exCardMap.at(1) = 1;
+		table.oneTimeRequestRobot(1, 0);
+		check(table.event[0] == 1, "spent a card to lose all reputation");
+		p.persona = Persona::Merchant;
+		table.oneTimeRequestRobot(1, 45);
+		check(table.event[0] == (int)DegreeType::Normal, "merchant ignored salary");
+		p.persona = Persona::Scholar;
+		table.oneTimeRequestRobot(1, 45);
+		check(table.event[0] == (int)DegreeType::Science, "scholar ignored specialization");
+		table.init(bots);
+		check(table.round == 0 && !table.players.at(1).cardsPlayed, "stale results after rematch");
+		table.active = 1;
+		table.players.at(1).state = PlayerState::Human;
+		table.maximumWaitingTimeInMilliseconds = 40;
+		table.moveIntervalInMilliseconds = 0;
+		{
+			lock_guard<mutex> lock(table.turnMutex);
+			table.request(0);
+		}
+		check(table.players.at(1).state == PlayerState::HumanLeft && timeouts == 1 && table.remainingMs() == 0 && table.pendingEvent < 0, "deadline did not expire");
+	}
+
+	// Reproduce the same opening position and seeds for each route. Include
+	// entrance fees, forced stops and the exit landing, keep pay and cards separate.
+	static void simulate(unsigned offset) {
+		constexpr int samples = 1000;
+		TableInstance table(nullptr);
+		unordered_map<int,ClientState> bots{{1, ClientState::Robot}, {2, ClientState::Robot},
+			{3, ClientState::Robot}, {4, ClientState::Robot}};
+		cout << "route net_score turns raise dividend cards_left\n";
+		for (int tile : {6, 9, 14, 17, 22, 25, 27, 30}) {
+			double score = 0, turns = 0, salary = 0, dividend = 0, cards = 0;
+			for (int seed = 0; seed < samples; ++seed) {
+				table.rng.seed(offset + 7000 + seed);
+				table.init(bots);
+				table.active = 1;
+				table.moveIntervalInMilliseconds = 0;
+				auto& p = table.players.at(1);
+				p.position = MapHelper::getPoint(tile);
+				p.money = 8000;
+				int before = table.playerScore(p), pay = p.salary;
+				table.event.eventSet(vector<int>{1});
+				table.handleEvents(ActionType::DefaultEnd);
+				for (int t = 0; p.careerSelect || p.position->pointType == PointType::Career; ++t) {
+					check(t < 100, "career failed to finish");
+					++turns;
+					if (p.cantMove) p.cant_move_modifier(false);
+					else table.action();
+					table.checkBankruptcy();
+				}
+				score += table.playerScore(p) - before;
+				salary += p.salary - pay;
+				dividend += p.dividend();
+				cards += table.collect(true, 1).size() + table.collect(false, 1).size();
+			}
+			cout << tile << ' ' << score/samples << ' ' << turns/samples << ' ' << salary/samples
+				<< ' ' << dividend/samples << ' ' << cards/samples << '\n';
+		}
+		double wins[5]{}, rounds = 0, played = 0;
+		for (int seed = 0; seed < samples; ++seed) {
+			table.rng.seed(offset + 9000 + seed);
+			table.init(bots);
+			table.moveIntervalInMilliseconds = 0;
+			table.start();
+			check(table.round > 0 && table.checkGameOver(), "incomplete simulation");
+			rounds += table.round;
+			int best = 0, tied = 0;
+			for (const auto& entry : table.players) {
+				int score = table.playerScore(entry.second);
+				if (score > best) { best = score; tied = 0; }
+				if (score == best) ++tied;
+				played += entry.second.cardsPlayed;
+			}
+			for (const auto& entry : table.players)
+				if (table.playerScore(entry.second) == best) wins[(int)entry.second.persona] += 1.0/tied;
+		}
+		cout << samples << " games, mean rounds " << rounds/samples << ", cards/game " << played/samples
+			<< ", shared wins merchant/adventurer/scholar/rival";
+		for (int i = 1; i <= 4; ++i) cout << ' ' << wins[i];
+		cout << '\n';
+	}
+
 	static void balance() {
 		TableInstance table([](int, const json&) {});
 		unordered_map<int,ClientState> bots{{1, ClientState::Robot}, {2, ClientState::Robot}};
@@ -209,9 +317,14 @@ struct TableTest {
 	}
 };
 
-int main() {
+int main(int argc, char** argv) {
 	try {
 		MapHelper::mapSetup();
+		if ((argc == 2 || argc == 3) && string(argv[1]) == "--simulate") {
+			TableTest::simulate(argc == 3 ? static_cast<unsigned>(stoul(argv[2])) : 0);
+			MapHelper::mapCleanup();
+			return 0;
+		}
 		for (auto input : {"", "[", "123x", "{", "[true,]", "9223372036854775808", "\"abc"}) {
 			bool rejected = false;
 			try { json::create(input); } catch (const exception&) { rejected = true; }
@@ -223,6 +336,7 @@ int main() {
 		check(!event.eventSet(vector<json>{}), "empty event");
 		check(event.eventSet(vector<int>{1}) && !event.eventSet(vector<int>{2}), "duplicate response");
 		TableTest::balance();
+		TableTest::decisions();
 		TableTest::play();
 		int starts = 0;
 		Room room(1, 2, [&](int, const json& msg) {
